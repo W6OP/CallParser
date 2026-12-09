@@ -75,7 +75,10 @@
     <Compile Include="Hit.cs" />
     <Compile Include="PrefixFileParser.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
-    <Compile Include="QRZLookup.cs" />
+    <Compile Include="QrzException.cs" />
+    <Compile Include="QrzRecord.cs" />
+    <Compile Include="QrzService.cs" />
+    <Compile Include="QrzSession.cs" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="PrefixList.xml">

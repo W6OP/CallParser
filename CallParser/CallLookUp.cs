@@ -48,32 +48,73 @@ namespace W6OP.CallParser
 
         private ConcurrentDictionary<string, Hit> HitCache;
 
-        private QRZLookup QRZLookup = new QRZLookup();
-
         // disable caching when not doing batch lookups
         private bool IsBatchLookup = false;
-        private string QRZUserId;
-        private string QRZPassword;
-        private bool UseQRZLookup;
         private readonly string StopIndicator = ".";
+
+        /// <summary>
+        /// The QRZ.com session used by QrzLogon and LookUpQrz. It holds
+        /// the session key and caches lookups for the life of this object.
+        /// </summary>
+        public QrzSession Qrz { get; }
 
         /// <summary>
         /// Public constructor.
         /// </summary>
         /// <param name="prefixFileParser"></param>
         public CallLookUp(PrefixFileParser prefixFileParser)
+            : this(prefixFileParser, new QrzSession())
+        {
+        }
+
+        /// <summary>
+        /// Constructor with a given QRZ.com session (for tests, or to share one session).
+        /// </summary>
+        /// <param name="prefixFileParser"></param>
+        /// <param name="qrzSession"></param>
+        public CallLookUp(PrefixFileParser prefixFileParser, QrzSession qrzSession)
         {
             CallSignPatterns = prefixFileParser.CallSignPatterns;
             SetAdifs(prefixFileParser.Adifs);
             PortablePrefixes = prefixFileParser.PortablePrefixes;
 
-            QRZLookup.OnErrorDetected += QRZLookup_OnErrorDetected;
+            Qrz = qrzSession ?? throw new ArgumentNullException(nameof(qrzSession));
         }
 
-        private void QRZLookup_OnErrorDetected(string message)
+        #region QRZ.com
+
+        /// <summary>
+        /// Log on to QRZ.com. The credentials are kept in memory only, so the
+        /// session can log on again by itself when the key expires.
+        /// </summary>
+        /// <exception cref="QrzException">The logon failed.</exception>
+        public void QrzLogon(string userId, string password)
         {
-            throw new Exception(message);
+            Qrz.Logon(userId, password);
         }
+
+        /// <summary>
+        /// Forget the QRZ.com session key and credentials.
+        /// </summary>
+        public void QrzLogoff()
+        {
+            Qrz.Logoff();
+        }
+
+        /// <summary>
+        /// Look up a call sign on QRZ.com for its grid, state and other
+        /// details. Each call is asked only once; later lookups come from
+        /// the cache. Safe to call from several threads.
+        /// </summary>
+        /// <param name="callSign">The call sign.</param>
+        /// <returns>The QRZ.com record, or null when QRZ.com does not have the call.</returns>
+        /// <exception cref="QrzException">Not logged on, the network failed or QRZ.com refused the request.</exception>
+        public QrzRecord LookUpQrz(string callSign)
+        {
+            return Qrz.LookUp(callSign);
+        }
+
+        #endregion
 
         /// <summary>
         /// Look up a single call sign. First make sure it is a valid call sign.
@@ -84,7 +125,6 @@ namespace W6OP.CallParser
         {
             HitList = new ConcurrentBag<Hit>();
             IsBatchLookup = false;
-            UseQRZLookup = false;
 
             try
             {
@@ -93,33 +133,6 @@ namespace W6OP.CallParser
             catch (Exception)
             {
                 throw new Exception("Invalid call sign format.");
-            }
-
-            return HitList.AsEnumerable();
-        }
-
-        /// <summary>
-        /// Look up a single call sign. First make sure it is a valid call sign.
-        /// Use QRZ.com lookup when necessary.
-        /// </summary>
-        /// <param name="callSign"></param>
-        /// <returns>IEnumerable<Hit></returns>
-        public IEnumerable<Hit> LookUpCall(string callSign, string userId, string password)
-        {
-            HitList = new ConcurrentBag<Hit>();
-            IsBatchLookup = false;
-            UseQRZLookup = true;
-
-            QRZUserId = userId;
-            QRZPassword = password;
-
-            try
-            {
-                ProcessCallSign(callSign.ToUpper());
-            }
-            catch (Exception ex)
-            {
-                throw new Exception(ex.Message);
             }
 
             return HitList.AsEnumerable();
@@ -151,7 +164,6 @@ namespace W6OP.CallParser
             HitCache = new ConcurrentDictionary<string, Hit>();
 
             IsBatchLookup = true;
-            UseQRZLookup = false;
 
             if (callSigns == null)
             {
@@ -734,21 +746,6 @@ namespace W6OP.CallParser
                 if (IsBatchLookup)
                 {
                     HitCache.TryAdd(hit.CallSign, hit);
-                }
-
-                if (!UseQRZLookup)
-                {
-                    continue;
-                }
-
-                if (QRZLookup.QRZLogon(QRZUserId, QRZPassword))
-                {
-                    XDocument xDocument = QRZLookup.QRZRequest(callStructure.BaseCall);
-                    if (xDocument != null)
-                    {
-                        PrefixData prefixDataQRZ = new PrefixData(xDocument);
-                        HitList.Add(new Hit(prefixDataQRZ));
-                    }
                 }
             }
         }

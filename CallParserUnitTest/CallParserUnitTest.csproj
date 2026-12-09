@@ -84,6 +84,7 @@
   </Choose>
   <ItemGroup>
     <Compile Include="ParserUnitTest.cs" />
+    <Compile Include="QrzSessionTests.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>

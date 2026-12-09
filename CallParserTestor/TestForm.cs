@@ -176,12 +176,10 @@ namespace CallParserTestor
                 {
                     if (CheckBoxQRZ.CheckState == CheckState.Checked)
                     {
-                        hitCollection = _CallLookUp.LookUpCall(TextBoxCall.Text, TextBoxQRZuserId.Text, TextBoxQRZPassword.Text);
+                        LookUpOnQrz(TextBoxCall.Text);
                     }
-                    else
-                    {
-                        hitCollection = _CallLookUp.LookUpCall(TextBoxCall.Text);
-                    }
+
+                    hitCollection = _CallLookUp.LookUpCall(TextBoxCall.Text);
 
                     if (hitCollection != null)
                     {
@@ -215,6 +213,45 @@ namespace CallParserTestor
 
             Cursor.Current = Cursors.Default;
             Console.WriteLine("Finished");
+        }
+
+        /// <summary>
+        /// Log on to QRZ.com if needed, look up the call and show the
+        /// QRZ.com result as the first row: grid, state, county and the
+        /// subscription status in the flags column.
+        /// </summary>
+        /// <param name="callSign"></param>
+        private void LookUpOnQrz(string callSign)
+        {
+            try
+            {
+                if (!_CallLookUp.Qrz.IsLoggedOn)
+                {
+                    _CallLookUp.QrzLogon(TextBoxQRZuserId.Text, TextBoxQRZPassword.Text);
+                }
+
+                QrzRecord record = _CallLookUp.LookUpQrz(callSign);
+                string status = $"subscription: {_CallLookUp.Qrz.SubscriptionExpires}, lookups today: {_CallLookUp.Qrz.LookupCount}";
+
+                if (record == null)
+                {
+                    UpdateListViewResults(callSign, PrefixKind.None, "QRZ: not found", "", "", status);
+                    return;
+                }
+
+                string details = $"QRZ grid={record.Grid} county={record.County} geoloc={record.GeoLocationSource}";
+                if (record.IsSubscriptionLimited)
+                {
+                    details += " (limited: " + record.Message + ")";
+                }
+
+                UpdateListViewResults(record.CallSign, PrefixKind.DXCC, record.Country, record.State,
+                    record.Dxcc.ToString(), details + "; " + status);
+            }
+            catch (QrzException ex)
+            {
+                MessageBox.Show(ex.Message, "QRZ.com " + ex.Kind, MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+            }
         }
 
         /// <summary>
