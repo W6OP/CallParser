@@ -231,7 +231,7 @@ namespace CallParserTestor
                 }
 
                 QrzRecord record = _CallLookUp.LookUpQrz(callSign);
-                string status = $"subscription: {_CallLookUp.Qrz.SubscriptionExpires}, lookups today: {_CallLookUp.Qrz.LookupCount}";
+                string status = $"subscription: {_CallLookUp.Qrz.SubscriptionExpires}, QRZ count: {_CallLookUp.Qrz.QrzCount}";
 
                 if (record == null)
                 {

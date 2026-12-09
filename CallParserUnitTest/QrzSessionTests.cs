@@ -136,7 +136,7 @@ namespace CallParserUnitTest
             CollectionAssert.AreEqual(new[] { "test-key" }, service.LookupKeys);
             CollectionAssert.AreEqual(new[] { "W1ABC" }, service.LookupCalls);
             Assert.IsTrue(session.IsSubscriber);
-            Assert.AreEqual("13", session.LookupCount);
+            Assert.AreEqual("13", session.QrzCount);
         }
 
         [TestMethod]
@@ -457,7 +457,7 @@ namespace CallParserUnitTest
             session.Logon(userId, password);
 
             Assert.IsTrue(session.IsLoggedOn);
-            TestContext.WriteLine($"Subscription: {session.SubscriptionExpires}  Lookups today: {session.LookupCount}");
+            TestContext.WriteLine($"Subscription: {session.SubscriptionExpires}  QRZ count: {session.QrzCount}");
 
             foreach (string call in calls.Split(',').Select(c => c.Trim()).Where(c => c.Length > 0))
             {

@@ -68,8 +68,12 @@ namespace W6OP.CallParser
         /// <summary>The last informational message QRZ.com sent.</summary>
         public string LastMessage { get; private set; } = "";
 
-        /// <summary>Lookups made today by this account, as QRZ.com last reported.</summary>
-        public string LookupCount { get; private set; } = "";
+        /// <summary>
+        /// The Count value from the last QRZ.com reply. The spec calls it this
+        /// user's lookups in the last 24 hours, but real replies show a much
+        /// larger number, so treat it as information only.
+        /// </summary>
+        public string QrzCount { get; private set; } = "";
 
         /// <summary>Number of call signs in the cache (found and not found).</summary>
         public int CacheCount => cache.Count;
@@ -316,7 +320,7 @@ namespace W6OP.CallParser
 
             if (info.Count.Length > 0)
             {
-                LookupCount = info.Count;
+                QrzCount = info.Count;
             }
 
             if (info.Message.Length > 0)
