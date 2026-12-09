@@ -521,15 +521,16 @@ namespace W6OP.CallParser
                             && prefixData.SecondaryIndexKey.ContainsKey(firstFourCharacters.secondCharacter))
                         {
                             // shortcut to next prefixData if no match on third character
+                            // (a mask shorter than three characters matches any third character)
                             if (pattern.Length >= 3
-                                && !prefixData.TertiaryIndexKey.ContainsKey(firstFourCharacters.thirdCharacter))
+                                && !prefixData.MayMatchThird(firstFourCharacters.thirdCharacter))
                             {
                                 continue;
                             }
 
                             // shortcut to next prefixData if no match on fourth character
                             if (pattern.Length >= 4
-                               && !prefixData.QuatinaryIndexKey.ContainsKey(firstFourCharacters.fourthCharacter))
+                               && !prefixData.MayMatchFourth(firstFourCharacters.fourthCharacter))
                             {
                                 continue;
                             }
@@ -556,6 +557,15 @@ namespace W6OP.CallParser
                                     break;
                             }
                         }
+                    }
+
+                    // Stop at the longest pattern that matched. Shorter patterns
+                    // compare only the start of each mask, so they would add wrong
+                    // entries: UA0LQE would also match European Russia's U[A-I]##
+                    // and VP2MAA England's VP2[#A-DF-LN-UW-Z].
+                    if (prefixDataList.Count > 0)
+                    {
+                        break;
                     }
                 }
                 // remove last character

@@ -58,6 +58,26 @@ namespace W6OP.CallParser
         internal Dictionary<string, byte> TertiaryIndexKey = new Dictionary<string, byte>();
         internal Dictionary<string, byte> QuatinaryIndexKey = new Dictionary<string, byte>();
 
+        /// <summary>
+        /// True when a mask is too short to test the third (or fourth) character,
+        /// so any character there can still match. SetSearchRank accepts such
+        /// a mask at a longer pattern, so the index check must not drop it.
+        /// </summary>
+        internal bool HasMaskShorterThanThree;
+        internal bool HasMaskShorterThanFour;
+
+        /// <summary>
+        /// Could a mask of this entry match this third character?
+        /// </summary>
+        internal bool MayMatchThird(string third) =>
+            HasMaskShorterThanThree || TertiaryIndexKey.ContainsKey(third);
+
+        /// <summary>
+        /// Could a mask of this entry match this fourth character?
+        /// </summary>
+        internal bool MayMatchFourth(string fourth) =>
+            HasMaskShorterThanFour || QuatinaryIndexKey.ContainsKey(fourth);
+
         public bool IsQRZInformation { get; set; }
 
         /// <summary>
@@ -307,7 +327,17 @@ namespace W6OP.CallParser
         internal void SetPrimaryMaskList(List<string[]> value)
         {
             MaskList.Add(value);
-           
+
+            if (value.Count < 3)
+            {
+                HasMaskShorterThanThree = true;
+            }
+
+            if (value.Count < 4)
+            {
+                HasMaskShorterThanFour = true;
+            }
+
             foreach (var first in value[0])
             {
                 if (!PrimaryIndexKey.ContainsKey(first))
