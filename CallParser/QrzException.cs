@@ -35,6 +35,28 @@ namespace W6OP.CallParser
     }
 
     /// <summary>
+    /// Details for QrzSession.RetryingAfterTooManyRequests.
+    /// </summary>
+    public class QrzRetryEventArgs : EventArgs
+    {
+        public QrzRetryEventArgs(string callSign, TimeSpan delay, string message)
+        {
+            CallSign = callSign;
+            Delay = delay;
+            Message = message;
+        }
+
+        /// <summary>The call being looked up.</summary>
+        public string CallSign { get; }
+
+        /// <summary>How long lookups pause before the retry.</summary>
+        public TimeSpan Delay { get; }
+
+        /// <summary>What QRZ.com said.</summary>
+        public string Message { get; }
+    }
+
+    /// <summary>
     /// Thrown when a QRZ.com logon or lookup fails.
     /// </summary>
     [Serializable]

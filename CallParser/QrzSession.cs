@@ -39,7 +39,7 @@ namespace W6OP.CallParser
         /// Create a session that talks to QRZ.com.
         /// </summary>
         public QrzSession()
-            : this(new QrzService(), TimeSpan.FromSeconds(60))
+            : this(new QrzService(), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(5))
         {
         }
 
@@ -49,10 +49,40 @@ namespace W6OP.CallParser
         /// <param name="qrzService">The web requests to use.</param>
         /// <param name="minimumRenewalInterval">Shortest time between automatic logons after a session timeout.</param>
         public QrzSession(IQrzService qrzService, TimeSpan minimumRenewalInterval)
+            : this(qrzService, minimumRenewalInterval, TimeSpan.FromSeconds(5))
+        {
+        }
+
+        /// <summary>
+        /// Create a session with a given service (tests pass a fake).
+        /// </summary>
+        /// <param name="qrzService">The web requests to use.</param>
+        /// <param name="minimumRenewalInterval">Shortest time between automatic logons after a session timeout.</param>
+        /// <param name="tooManyRequestsDelay">How long to wait before the one retry after "Too many requests".</param>
+        public QrzSession(IQrzService qrzService, TimeSpan minimumRenewalInterval, TimeSpan tooManyRequestsDelay)
         {
             this.qrzService = qrzService ?? throw new ArgumentNullException(nameof(qrzService));
             this.minimumRenewalInterval = minimumRenewalInterval;
+            this.tooManyRequestsDelay = tooManyRequestsDelay;
         }
+
+        private readonly TimeSpan tooManyRequestsDelay;
+
+        // Lookups wait until this time (DateTime ticks, UTC) after QRZ.com
+        // says "Too many requests", so every thread backs off, not just one.
+        private long pauseUntilTicks;
+
+        /// <summary>
+        /// Raised when QRZ.com answers "Too many requests" and the lookup
+        /// will wait and try once more. Raised on the thread doing the lookup;
+        /// a UI handler must switch to the UI thread itself. If the retry also
+        /// fails, LookUp throws QrzException with Kind TooManyRequests.
+        /// </summary>
+        public event EventHandler<QrzRetryEventArgs> RetryingAfterTooManyRequests;
+
+        /// <summary>Number of times QRZ.com answered "Too many requests".</summary>
+        public int TooManyRequestsCount => tooManyRequestsCount;
+        private int tooManyRequestsCount;
 
         /// <summary>True while a session key is held.</summary>
         public bool IsLoggedOn => sessionKey != null;
@@ -280,7 +310,80 @@ namespace W6OP.CallParser
             return reply.Record;
         }
 
+        /// <summary>
+        /// Send one lookup. If QRZ.com answers "Too many requests" (in the
+        /// reply or as HTTP 429), tell the caller, pause all lookups for
+        /// tooManyRequestsDelay and try once more. A second "Too many
+        /// requests" is returned (or thrown) to the caller as it is.
+        /// </summary>
         private ParsedReply SendLookup(string call, string key)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                WaitForPause();
+
+                ParsedReply reply;
+                try
+                {
+                    reply = SendLookupOnce(call, key);
+                }
+                catch (QrzException ex) when (ex.Kind == QrzErrorKind.TooManyRequests)
+                {
+                    Interlocked.Increment(ref tooManyRequestsCount);
+                    if (attempt > 1)
+                    {
+                        throw;
+                    }
+
+                    StartPause(call, ex.Message);
+                    continue;
+                }
+
+                if (QrzException.Classify(reply.Session.Error) == QrzErrorKind.TooManyRequests)
+                {
+                    Interlocked.Increment(ref tooManyRequestsCount);
+                    if (attempt == 1)
+                    {
+                        StartPause(call, reply.Session.Error);
+                        continue;
+                    }
+                }
+
+                return reply;
+            }
+        }
+
+        private void StartPause(string call, string message)
+        {
+            long until = DateTime.UtcNow.Add(tooManyRequestsDelay).Ticks;
+            long current;
+
+            // Keep the later of the two times if another thread set one.
+            do
+            {
+                current = Interlocked.Read(ref pauseUntilTicks);
+                if (current >= until)
+                {
+                    break;
+                }
+            }
+            while (Interlocked.CompareExchange(ref pauseUntilTicks, until, current) != current);
+
+            RetryingAfterTooManyRequests?.Invoke(this, new QrzRetryEventArgs(call, tooManyRequestsDelay, message));
+        }
+
+        private void WaitForPause()
+        {
+            long until = Interlocked.Read(ref pauseUntilTicks);
+            long now = DateTime.UtcNow.Ticks;
+
+            if (until > now)
+            {
+                Thread.Sleep(new TimeSpan(until - now));
+            }
+        }
+
+        private ParsedReply SendLookupOnce(string call, string key)
         {
             Interlocked.Increment(ref requestCount);
 

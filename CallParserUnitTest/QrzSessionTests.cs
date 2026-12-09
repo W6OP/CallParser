@@ -113,7 +113,7 @@ namespace CallParserUnitTest
     public class QrzSessionTests
     {
         private static QrzSession NewSession(FakeQrzService service) =>
-            new QrzSession(service, TimeSpan.Zero);
+            new QrzSession(service, TimeSpan.Zero, TimeSpan.Zero);
 
         [TestMethod]
         public void SuccessfulLookupReturnsGridAndState()
@@ -219,13 +219,132 @@ namespace CallParserUnitTest
         {
             var service = new FakeQrzService(
                 new[] { QrzReplies.Logon("test-key") },
-                new[] { QrzReplies.LookupError("Too many requests"), QrzReplies.Found() });
+                new[] { QrzReplies.LookupError("Unexpected service message"), QrzReplies.Found() });
             var session = NewSession(service);
             session.Logon("test-user", "test-password");
 
             TestHelpers.Throws(() => session.LookUp("W1ABC"));
             Assert.IsNotNull(session.LookUp("W1ABC"));
             Assert.AreEqual(2, service.LookupCalls.Count);
+        }
+
+        [TestMethod]
+        public void TooManyRequestsRetriesOnceAndTellsCaller()
+        {
+            var service = new FakeQrzService(
+                new[] { QrzReplies.Logon("test-key") },
+                new[] { QrzReplies.LookupError("Too many requests"), QrzReplies.Found() });
+            var session = NewSession(service);
+            var events = new List<QrzRetryEventArgs>();
+            session.RetryingAfterTooManyRequests += (sender, e) => events.Add(e);
+            session.Logon("test-user", "test-password");
+
+            QrzRecord record = session.LookUp("W1ABC");
+
+            Assert.IsNotNull(record);
+            Assert.AreEqual("FN42", record.Grid);
+            Assert.AreEqual(2, service.LookupCalls.Count);
+            Assert.AreEqual(1, events.Count);
+            Assert.AreEqual("W1ABC", events[0].CallSign);
+            Assert.AreEqual("Too many requests", events[0].Message);
+            Assert.AreEqual(1, session.TooManyRequestsCount);
+        }
+
+        [TestMethod]
+        public void TooManyRequestsTwiceThrowsAndIsNotCached()
+        {
+            var service = new FakeQrzService(
+                new[] { QrzReplies.Logon("test-key") },
+                new[] { QrzReplies.LookupError("Too many requests"), QrzReplies.LookupError("Too many requests"), QrzReplies.Found() });
+            var session = NewSession(service);
+            int eventCount = 0;
+            session.RetryingAfterTooManyRequests += (sender, e) => eventCount++;
+            session.Logon("test-user", "test-password");
+
+            var ex = TestHelpers.Throws(() => session.LookUp("W1ABC"));
+
+            Assert.AreEqual(QrzErrorKind.TooManyRequests, ex.Kind);
+            Assert.AreEqual(1, eventCount);
+            Assert.AreEqual(2, session.TooManyRequestsCount);
+            Assert.IsNotNull(session.LookUp("W1ABC"));
+            Assert.AreEqual(3, service.LookupCalls.Count);
+        }
+
+        [TestMethod]
+        public void Http429FromServiceIsRetried()
+        {
+            int calls = 0;
+            var service = new FakeQrzService(
+                new[] { QrzReplies.Logon("test-key") },
+                (call, key) =>
+                {
+                    if (++calls == 1)
+                    {
+                        throw new QrzException(QrzErrorKind.TooManyRequests, "QRZ.com: too many requests (HTTP 429).");
+                    }
+                    return QrzReplies.Found(call, key);
+                });
+            var session = NewSession(service);
+            int eventCount = 0;
+            session.RetryingAfterTooManyRequests += (sender, e) => eventCount++;
+            session.Logon("test-user", "test-password");
+
+            Assert.IsNotNull(session.LookUp("W1ABC"));
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(1, eventCount);
+        }
+
+        [TestMethod]
+        public void RetryWaitsForTheDelay()
+        {
+            var service = new FakeQrzService(
+                new[] { QrzReplies.Logon("test-key") },
+                new[] { QrzReplies.LookupError("Too many requests"), QrzReplies.Found() });
+            var session = new QrzSession(service, TimeSpan.Zero, TimeSpan.FromMilliseconds(300));
+            session.Logon("test-user", "test-password");
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.IsNotNull(session.LookUp("W1ABC"));
+            watch.Stop();
+
+            Assert.IsTrue(watch.ElapsedMilliseconds >= 250, "Waited " + watch.ElapsedMilliseconds + " ms");
+        }
+
+        [TestMethod]
+        public void PauseAfterTooManyRequestsAppliesToOtherLookups()
+        {
+            bool firstW1ABC = true;
+            var service = new FakeQrzService(
+                new[] { QrzReplies.Logon("test-key") },
+                (call, key) =>
+                {
+                    if (call == "W1ABC" && firstW1ABC)
+                    {
+                        firstW1ABC = false;
+                        return QrzReplies.LookupError("Too many requests");
+                    }
+                    return QrzReplies.Found(call, key);
+                });
+            var session = new QrzSession(service, TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
+            long otherLookupMs = -1;
+
+            // While W1ABC is paused, look up another call on another thread:
+            // it must wait for the same pause.
+            session.RetryingAfterTooManyRequests += (sender, e) =>
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                Task.Run(() => session.LookUp("W1ABD")).Wait();
+                otherLookupMs = watch.ElapsedMilliseconds;
+            };
+            session.Logon("test-user", "test-password");
+
+            Assert.IsNotNull(session.LookUp("W1ABC"));
+            Assert.IsTrue(otherLookupMs >= 400, "Other lookup waited " + otherLookupMs + " ms");
+
+            // Once the pause has passed, lookups go straight through.
+            var after = System.Diagnostics.Stopwatch.StartNew();
+            Assert.IsNotNull(session.LookUp("W1ABE"));
+            Assert.IsTrue(after.ElapsedMilliseconds < 250, "Waited " + after.ElapsedMilliseconds + " ms");
         }
 
         [TestMethod]
@@ -271,7 +390,9 @@ namespace CallParserUnitTest
 
             foreach (var (message, expected) in cases)
             {
-                var service = new FakeQrzService(new[] { QrzReplies.Logon("test-key") }, new[] { QrzReplies.LookupError(message) });
+                // Two replies: "Too many requests" is retried once.
+                var service = new FakeQrzService(new[] { QrzReplies.Logon("test-key") },
+                    new[] { QrzReplies.LookupError(message), QrzReplies.LookupError(message) });
                 var session = NewSession(service);
                 session.Logon("test-user", "test-password");
 

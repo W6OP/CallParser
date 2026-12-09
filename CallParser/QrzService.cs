@@ -90,6 +90,10 @@ namespace W6OP.CallParser
                 using StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8);
                 return reader.ReadToEnd();
             }
+            catch (WebException ex) when ((ex.Response as HttpWebResponse)?.StatusCode == (HttpStatusCode)429)
+            {
+                throw new QrzException(QrzErrorKind.TooManyRequests, "QRZ.com: too many requests (HTTP 429).", ex);
+            }
             catch (WebException ex)
             {
                 // Don't include the URL: it holds the password or session key.
