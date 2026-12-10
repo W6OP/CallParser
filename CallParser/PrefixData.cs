@@ -36,17 +36,21 @@ namespace W6OP.CallParser
         }
 
         /// <summary>
-        /// sort so we look at the longest first - otherwise could exit on shorter match
+        /// sort so we look at the longest first - otherwise could exit on shorter match.
+        /// Sorted once here, after all masks are added, not again on every lookup.
         /// </summary>
         internal void SortMaskList()
         {
-           SortedMaskList = MaskList.OrderByDescending(x => x.Count);
+           SortedMaskList = MaskList.OrderByDescending(x => x.Count).ToList();
+           SortedMaskBits = SortedMaskList.Select(BuildMaskBits).ToList();
         }
 
         // public properties
 
         // // sort so we look at the longest first - otherwise could exit on shorter match
-        private IEnumerable<List<string[]>> SortedMaskList = null;
+        private List<List<string[]>> SortedMaskList = null;
+        // the characters each mask allows, as bits - see BuildMaskBits
+        private List<ulong[]> SortedMaskBits = null;
         private HashSet<List<string[]>> MaskList = new HashSet<List<string[]>>();
 
         /// <summary>
@@ -80,16 +84,7 @@ namespace W6OP.CallParser
 
         public bool IsQRZInformation { get; set; }
 
-        /// <summary>
-        /// The rank of the result over other results - used internally.
-        /// </summary>
-        internal int Rank { get; set; }
         internal XElement PrefixXml { get; set; }
-        /// <summary>
-        /// searchRank for portable prefixes - 
-        /// VK0M/MB5KET hits Heard first and then Macquarie
-        /// </summary>
-        internal int SearchRank { get; set; }
 
         private HashSet<int> dxccMerged;
         public HashSet<int> DXCCMerged { get => dxccMerged; set => dxccMerged = value; }
@@ -188,49 +183,36 @@ namespace W6OP.CallParser
 
         /// <summary>
         /// Determine if a mask exists that matches the prefix.
-        /// Set the SearchRank which determines the order of display
-        /// and sometimes if others get to be displayed. 
+        /// The search rank determines the order of display
+        /// and sometimes if others get to be displayed.
         /// // VK0M/MB5KET hits Heard I. first and then Macquarie but Macquarie
         /// is correct - VP2V/, VP2M/ also
+        /// The rank is returned, not stored on this object, because the same
+        /// PrefixData is shared by lookups running in parallel.
         /// </summary>
         /// <param name="prefix"></param>
         /// <param name="excludePortablePrefixes"></param>
-        /// <param name="searchRank"></param>
-        /// <returns></returns>
-        internal bool SetSearchRank(string prefix, bool excludePortablePrefixes)
+        /// <returns>The search rank, or 0 when no mask matches.</returns>
+        internal int GetSearchRank(string prefix, bool excludePortablePrefixes)
         {
-            SearchRank = 0;
-            // performance enhancement
             int prefixLength = prefix.Length;
-            string first = prefix.Substring(0, 1);
-            string second = prefix.Substring(1, 1);
-            string third = null;
-            string fourth = null;
-            string fifth = null;
 
-            if (prefixLength > 2)
+            // the first two characters are always compared (a shorter prefix throws, as before)
+            if (prefixLength < 2)
             {
-                third = prefix.Substring(2, 1);
+                throw new ArgumentOutOfRangeException(nameof(prefix));
             }
 
-            if (prefixLength > 3)
+            for (int index = 0; index < SortedMaskList.Count; index++)
             {
-                fourth = prefix.Substring(3, 1);
-            }
+                List<string[]> maskItem = SortedMaskList[index];
+                ulong[] maskBits = SortedMaskBits[index];
 
-            if (prefixLength > 4)
-            {
-                fifth = prefix.Substring(4, 1);
-            }
-
-            foreach (List<string[]> maskItem in SortedMaskList)
-            {
                 // get the smaller of the two
                 int maxLength = prefixLength < maskItem.Count ? prefixLength : maskItem.Count;
 
                 // short circuit if first character fails
-                //if (!maskItem[0].Contains(first)) - very slow
-                if (Array.IndexOf(maskItem[0], first) == -1)
+                if (!MaskAllows(maskItem, maskBits, 0, prefix[0]))
                 {
                     continue;
                 }
@@ -241,82 +223,76 @@ namespace W6OP.CallParser
                     continue;
                 }
 
-                // this is almost 2 seconds slower per million calls
-                //if (excludePortablePrefixes && maskItem.Last()[0].Equals(PortableIndicator))
-                //{
-                //    continue;
-                //}
-
-                switch (maxLength)
+                // only masks of two to seven characters are compared
+                if (maxLength < 2 || maxLength > 7)
                 {
-                    case 2:
-                        if (Array.IndexOf(maskItem[1], second) != -1)
-                        {
-                            SearchRank = 2;
-                            return true;
-                        }
-                        break;
-                    case 3:
-                        // SLOWER
-                        //if (item[0].Contains(prefix.Substring(2, 1))
-                        //if (Array.Exists(maskItem[1], element => element == prefix.Substring(1, 1)) && Array.Exists(maskItem[2], element => element == prefix.Substring(2, 1)))
-                        //{
-                        //    SearchRank = 3;
-                        //    return true;
-                        //}
-                        if (Array.IndexOf(maskItem[1], second) != -1
-                            && Array.IndexOf(maskItem[2], third) != -1)
-                        {
-                            SearchRank = 3;
-                            return true;
-                        }
-                        break;
-                    case 4:
-                        if (Array.IndexOf(maskItem[1], second) != -1
-                            && Array.IndexOf(maskItem[2], third) != -1
-                            && Array.IndexOf(maskItem[3], fourth) != -1)
-                        {
-                            SearchRank = 4;
-                            return true;
-                        }
-                        break;
-                    case 5:
-                        if (Array.IndexOf(maskItem[1], second) != -1
-                            && Array.IndexOf(maskItem[2], third) != -1
-                            && Array.IndexOf(maskItem[3], fourth) != -1
-                            && Array.IndexOf(maskItem[4], fifth) != -1)
-                        {
-                            SearchRank = 5;
-                            return true;
-                        }
-                        break;
-                    case 6:
-                        if (Array.IndexOf(maskItem[1], second) != -1
-                            && Array.IndexOf(maskItem[2], third) != -1
-                            && Array.IndexOf(maskItem[3], fourth) != -1
-                            && Array.IndexOf(maskItem[4], fifth) != -1
-                            && Array.IndexOf(maskItem[5], prefix.Substring(5, 1)) != -1)
-                        {
-                            SearchRank = 6;
-                            return true;
-                        }
-                        break;
-                    case 7:
-                        if (Array.IndexOf(maskItem[1], second) != -1
-                            && Array.IndexOf(maskItem[2], third) != -1
-                            && Array.IndexOf(maskItem[3], fourth) != -1
-                            && Array.IndexOf(maskItem[4], fifth) != -1
-                            && Array.IndexOf(maskItem[5], prefix.Substring(5, 1)) != -1
-                            && Array.IndexOf(maskItem[6], prefix.Substring(6, 1)) != -1)
-                        {
-                            SearchRank = 7;
-                            return true;
-                        }
-                        break;
+                    continue;
+                }
+
+                // every character up to the shorter of the prefix and the mask must match
+                var position = 1;
+                while (position < maxLength && MaskAllows(maskItem, maskBits, position, prefix[position]))
+                {
+                    position++;
+                }
+
+                if (position == maxLength)
+                {
+                    return maxLength;
                 }
             }
 
-            return false;
+            return 0;
+        }
+
+        /// <summary>
+        /// Does this position of the mask hold this character? The same answer
+        /// as Array.IndexOf(maskItem[position], character as a string) != -1,
+        /// but plain ASCII characters are looked up in a bit set.
+        /// </summary>
+        private static bool MaskAllows(List<string[]> maskItem, ulong[] maskBits, int position, char character)
+        {
+            if (character < 64)
+            {
+                return (maskBits[position * 2] & (1UL << character)) != 0;
+            }
+
+            if (character < 128)
+            {
+                return (maskBits[position * 2 + 1] & (1UL << (character - 64))) != 0;
+            }
+
+            return Array.IndexOf(maskItem[position], character.ToString()) != -1;
+        }
+
+        /// <summary>
+        /// For each mask in SortedMaskList, two ulongs per position: bit n is
+        /// set when that position holds the one-character string for ASCII n.
+        /// </summary>
+        private static ulong[] BuildMaskBits(List<string[]> maskItem)
+        {
+            var bits = new ulong[maskItem.Count * 2];
+
+            for (int position = 0; position < maskItem.Count; position++)
+            {
+                foreach (string value in maskItem[position])
+                {
+                    if (value != null && value.Length == 1 && value[0] < 128)
+                    {
+                        char character = value[0];
+                        if (character < 64)
+                        {
+                            bits[position * 2] |= 1UL << character;
+                        }
+                        else
+                        {
+                            bits[position * 2 + 1] |= 1UL << (character - 64);
+                        }
+                    }
+                }
+            }
+
+            return bits;
         }
 
         /// <summary>

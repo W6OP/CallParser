@@ -30,13 +30,36 @@ namespace W6OP.CallParser
         private bool mergeHits;
         public bool MergeHits { get => mergeHits; set => mergeHits = value; }
 
-        private ConcurrentBag<Hit> HitList;
+        /// <summary>
+        /// Everything one lookup writes while it runs. Each call sign gets its
+        /// own, so lookups running in parallel never share or overwrite it.
+        /// </summary>
+        private sealed class LookupState
+        {
+            internal readonly List<Hit> Hits = new List<Hit>();
+
+            /// <summary>
+            /// The batch cache, or null for a single lookup.
+            /// </summary>
+            internal readonly ConcurrentDictionary<string, List<Hit>> Cache;
+
+            internal LookupState(ConcurrentDictionary<string, List<Hit>> cache)
+            {
+                Cache = cache;
+            }
+        }
 
         /// <summary>
         /// Dictionary of all possible patterns - speeds lookup
         /// </summary>
         private readonly ConcurrentDictionary<string, List<PrefixData>> CallSignPatterns;
         private readonly ConcurrentDictionary<string, List<PrefixData>> PortablePrefixes;
+
+        /// <summary>
+        /// Pattern and first two characters to the prefixDatas that can match them.
+        /// </summary>
+        private readonly ConcurrentDictionary<(string pattern, string first, string second), PrefixData[]> PatternCandidates =
+            new ConcurrentDictionary<(string pattern, string first, string second), PrefixData[]>();
 
         private SortedDictionary<int, PrefixData> adifs;
 
@@ -45,11 +68,6 @@ namespace W6OP.CallParser
             adifs = value;
         }
 
-
-        private ConcurrentDictionary<string, Hit> HitCache;
-
-        // disable caching when not doing batch lookups
-        private bool IsBatchLookup = false;
         private readonly string StopIndicator = ".";
 
         /// <summary>
@@ -123,19 +141,32 @@ namespace W6OP.CallParser
         /// <returns>IEnumerable<Hit></returns>
         public IEnumerable<Hit> LookUpCall(string callSign)
         {
-            HitList = new ConcurrentBag<Hit>();
-            IsBatchLookup = false;
+            var state = new LookupState(null);
 
             try
             {
-                ProcessCallSign(callSign.ToUpper());
+                ProcessCallSign(callSign.ToUpper(), state);
             }
             catch (Exception)
             {
                 throw new Exception("Invalid call sign format.");
             }
 
-            return HitList.AsEnumerable();
+            return InReturnOrder(state.Hits);
+        }
+
+        /// <summary>
+        /// Hits are returned last built first, the order the earlier
+        /// ConcurrentBag gave, so callers see the same order as before.
+        /// </summary>
+        private static List<Hit> InReturnOrder(List<Hit> hits)
+        {
+            var ordered = new List<Hit>(hits.Count);
+            for (int i = hits.Count - 1; i >= 0; i--)
+            {
+                ordered.Add(hits[i]);
+            }
+            return ordered;
         }
 
         /// <summary>
@@ -160,34 +191,41 @@ namespace W6OP.CallParser
         /// <returns>IEnumerable<Hit></returns>
         public IEnumerable<Hit> LookUpCall(List<string> callSigns)
         {
-            HitList = new ConcurrentBag<Hit>();
-            HitCache = new ConcurrentDictionary<string, Hit>();
-
-            IsBatchLookup = true;
-
             if (callSigns == null)
             {
                 throw new Exception("The call sign list must contain at least one entry.");
             }
 
-            // parallel foreach almost twice as fast but requires blocking collection
-            // comment out for debugging - need to use non parallel foreach for debugging
-            _ = Parallel.ForEach(callSigns, callSign =>
-           // foreach (var callSign in callSigns)
+            // all the hits of each call sign, so a repeated call is not processed again
+            var cache = new ConcurrentDictionary<string, List<Hit>>();
+            // the hits of each call sign by its position, so the results come
+            // back in the order of the list whatever order the threads finish in
+            var results = new List<Hit>[callSigns.Count];
+
+            // comment out for debugging - need to use a plain for loop for debugging
+            _ = Parallel.For(0, callSigns.Count, index =>
             {
+                var state = new LookupState(cache);
+
                 try
                 {
-                    ProcessCallSign(callSign.ToUpper());
+                    ProcessCallSign(callSigns[index].ToUpper(), state);
                 }
                 catch (Exception)
                 {
-                    // extremely rare
-                    // bury exception
+                    // invalid call sign - bury exception
                 }
-            }
-          );
 
-            return HitList.AsEnumerable();
+                results[index] = state.Hits;
+            });
+
+            var hitList = new List<Hit>();
+            foreach (var hits in results)
+            {
+                hitList.AddRange(InReturnOrder(hits));
+            }
+
+            return hitList;
         }
 
         /// <summary>
@@ -201,57 +239,88 @@ namespace W6OP.CallParser
         /// the first three characters are required for nationality identification.
         /// </summary>
         /// <param name="callSign"></param>
-        private void ProcessCallSign(string callSign)
+        private static bool HasWhiteSpace(string callSign)
+        {
+            foreach (char c in callSign)
+            {
+                if (char.IsWhiteSpace(c))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Does the call contain this many "/" in a row?
+        /// </summary>
+        private static bool HasSlashRun(string callSign, int length)
+        {
+            int run = 0;
+            foreach (char c in callSign)
+            {
+                run = c == '/' ? run + 1 : 0;
+                if (run == length)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void ProcessCallSign(string callSign, LookupState state)
         {
             // only trim call sign if neccessary to reduce string allocations
-            if (callSign.Any(char.IsWhiteSpace))
+            if (HasWhiteSpace(callSign))
             {
                 callSign = callSign.Trim();
                 // if there is a space in the call, reject it immediatley
-                if (callSign.Any(char.IsWhiteSpace))
+                if (HasWhiteSpace(callSign))
                 {
                     return;
                 }
             }
 
             // strip leading or trailing "/"  /W6OP/
-            // in this case .Equals is faster
-            if (callSign.First().Equals('/'))
+            // (an empty call throws here and is reported as invalid)
+            if (callSign[0] == '/')
             {
                 callSign = callSign.Substring(1);
             }
 
-            if (callSign.Last().Equals('/'))
+            if (callSign[callSign.Length - 1] == '/')
             {
                 callSign = callSign.Remove(callSign.Length - 1, 1);
             }
 
-            if (callSign.IndexOf("//") != -1)
+            // plain loops - String.IndexOf(string) is slow on .NET Framework
+            if (HasSlashRun(callSign, 2))
             {
                 callSign = callSign.Replace("//", "/");
             }
 
-            if (callSign.IndexOf("///") != -1)
+            if (HasSlashRun(callSign, 3))
             {
                 callSign = callSign.Replace("///", "/");
             }
 
             // look in the cache first
-            if (IsBatchLookup)
+            if (state.Cache != null && state.Cache.TryGetValue(callSign, out var cachedHits))
             {
-                if (HitCache.ContainsKey(callSign))
-                {
-                    HitList.Add(HitCache[callSign]);
-                    return;
-                }
+                state.Hits.AddRange(cachedHits);
+                return;
             }
 
             CallStructure callStructure = new CallStructure(callSign, PortablePrefixes);
 
             if (callStructure.CallStructureType != CallStructureType.Invalid)
             {
-                CollectMatches(callStructure);
+                CollectMatches(callStructure, state);
             }
+
+            // cache all the hits of this call (none for a call that does not
+            // resolve) - the list is not changed after this
+            state.Cache?.TryAdd(callSign, state.Hits);
         }
 
         /// <summary>
@@ -265,7 +334,7 @@ namespace W6OP.CallParser
         /// <param name="callOrPrefix"></param>
         /// /// <param name="fullCall"></param>
 
-        private void CollectMatches(CallStructure callStructure)
+        private void CollectMatches(CallStructure callStructure, LookupState state)
         {
             var callStructureType = callStructure.CallStructureType;
 
@@ -273,31 +342,21 @@ namespace W6OP.CallParser
             switch (callStructureType) // GT3UCQ/P
             {
                 case CallStructureType.CallPrefix:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
-                    break;
                 case CallStructureType.PrefixCall:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
-                    break;
                 case CallStructureType.CallPortablePrefix:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
-                    break;
                 case CallStructureType.CallPrefixPortable:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
-                    break;
                 case CallStructureType.PrefixCallPortable:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
-                    break;
                 case CallStructureType.PrefixCallText:
-                    if (CheckForPortablePrefix(callStructure: callStructure)) { return; }
+                    if (CheckForPortablePrefix(callStructure, state)) { return; }
                     break;
                 case CallStructureType.CallDigit:
-                    if (CheckReplaceCallArea(callStructure: callStructure)) { return; }
+                    if (CheckReplaceCallArea(callStructure, state)) { return; }
                     break;
                 default:
                     break;
             }
 
-            _ = SearchMainDictionary(callStructure, true);
+            _ = SearchMainDictionary(callStructure, true, state);
         }
 
         /// <summary>
@@ -311,7 +370,7 @@ namespace W6OP.CallParser
         /// <param name="saveHit"></param>
         /// <param name="mainPrefix"></param>
         /// <returns></returns>
-        private string SearchMainDictionary(CallStructure callStructure, bool saveHit)
+        private string SearchMainDictionary(CallStructure callStructure, bool saveHit, LookupState state)
         {
             var baseCall = callStructure.BaseCall;
             var prefix = callStructure.Prefix;
@@ -350,7 +409,10 @@ namespace W6OP.CallParser
             // first we look in all the "." patterns for calls like KG4AA vs KG4AAA
             var prefixDataList = MatchPattern(pattern, firstFourCharacters, prefix, out bool stopCharacterFound);
 
-            // now we have a list of possibilities // HG5ACZ/P 
+            // the rank of each match, used to order the hits
+            Dictionary<PrefixData, int> ranks = null;
+
+            // now we have a list of possibilities // HG5ACZ/P
             if (prefixDataList.Count > 0)
             {
                 switch (prefixDataList.Count)
@@ -361,21 +423,25 @@ namespace W6OP.CallParser
                         matches = new HashSet<PrefixData>(prefixDataList);
                         break;
                     default:
+                        ranks = new Dictionary<PrefixData, int>();
                         foreach (PrefixData prefixData in prefixDataList)
                         {
                             var primaryMaskList = prefixData.GetMaskList(firstFourCharacters.firstLetter,
                                                                          firstFourCharacters.secondLetter,
                                                                          stopCharacterFound);
 
-                            var tempMatches = RefineList(baseCall, prefixData, primaryMaskList);
-                            matches.UnionWith(tempMatches);
+                            if (RefineList(baseCall, primaryMaskList, out int rank))
+                            {
+                                matches.Add(prefixData);
+                                ranks[prefixData] = rank;
+                            }
                         }
                         break;
                 }
 
                 if (matches.Count > 0)
                 {
-                    mainPrefix = MatchesFound(callStructure, saveHit, matches);
+                    mainPrefix = MatchesFound(callStructure, saveHit, matches, ranks, state);
                     return mainPrefix;
                 }
             }
@@ -415,16 +481,17 @@ namespace W6OP.CallParser
         }
 
         /// <summary>
-        /// 
+        /// Does a mask of this entry match the call? The rank is how many
+        /// characters matched, from the last mask that matched.
         /// </summary>
         /// <param name="baseCall"></param>
-        /// <param name="foundItems"></param>
-        /// <param name="prefixData"></param>
         /// <param name="primaryMaskList"></param>
-        private HashSet<PrefixData> RefineList(string baseCall, PrefixData prefixData, List<List<string[]>> primaryMaskList)
+        /// <param name="matchRank"></param>
+        private bool RefineList(string baseCall, List<List<string[]>> primaryMaskList, out int matchRank)
         {
-            var matches = new HashSet<PrefixData>();
+            var matched = false;
             var rank = 0;
+            matchRank = 0;
 
             foreach (List<string[]> maskList in primaryMaskList)
             {
@@ -436,7 +503,7 @@ namespace W6OP.CallParser
 
                 for (var i = position; i < smaller; i++)
                 {
-                    if (maskList[position].Contains(baseCall.Substring(i, 1)) && isPrevious)
+                    if (Array.IndexOf(maskList[position], baseCall.Substring(i, 1)) != -1 && isPrevious)
                     {
                         rank = position + 1;
                     }
@@ -451,12 +518,12 @@ namespace W6OP.CallParser
                 // if found with 2 chars
                 if (rank.Equals(smaller) || maskList.Count == 2)
                 {
-                    prefixData.Rank = rank;
-                    matches.Add(prefixData);
+                    matchRank = rank;
+                    matched = true;
                 }
             }
 
-            return matches;
+            return matched;
         }
 
         /// <summary>
@@ -468,7 +535,8 @@ namespace W6OP.CallParser
         /// <param name="mainPrefix"></param>
         /// <param name="matches"></param>
         /// <returns></returns>
-        private string MatchesFound(CallStructure callStructure, bool saveHit, HashSet<PrefixData> matches)
+        private string MatchesFound(CallStructure callStructure, bool saveHit, HashSet<PrefixData> matches,
+                                    Dictionary<PrefixData, int> ranks, LookupState state)
         {
             string mainPrefix;
 
@@ -481,12 +549,12 @@ namespace W6OP.CallParser
             {
                 if (!MergeHits || matches.Count == 1)
                 {
-                    BuildHit(matches, callStructure);
+                    BuildHit(matches, callStructure, ranks, state);
                     mainPrefix = "";
                 }
                 else
                 {
-                    MergeMultipleHits(matches, callStructure);
+                    MergeMultipleHits(matches, callStructure, ranks, state);
                     mainPrefix = "";
                 }
 
@@ -513,49 +581,51 @@ namespace W6OP.CallParser
 
             while (pattern.Length > 1)
             {   // see if this is a valid pattern and get the prefixDatas that match that pattern
-                if (CallSignPatterns.TryGetValue(pattern.ToString(), out var query))
+                var patternKey = pattern.ToString();
+                if (CallSignPatterns.TryGetValue(patternKey, out var query))
                 {
-                    foreach (var prefixData in query)
+                    // only the prefixDatas whose masks can start with these two characters
+                    var candidates = GetPatternCandidates(patternKey, query,
+                                                          firstFourCharacters.firstCharacter,
+                                                          firstFourCharacters.secondCharacter);
+
+                    foreach (var prefixData in candidates)
                     {
-                        if (prefixData.PrimaryIndexKey.ContainsKey(firstFourCharacters.firstCharacter)
-                            && prefixData.SecondaryIndexKey.ContainsKey(firstFourCharacters.secondCharacter))
+                        // shortcut to next prefixData if no match on third character
+                        // (a mask shorter than three characters matches any third character)
+                        if (pattern.Length >= 3
+                            && !prefixData.MayMatchThird(firstFourCharacters.thirdCharacter))
                         {
-                            // shortcut to next prefixData if no match on third character
-                            // (a mask shorter than three characters matches any third character)
-                            if (pattern.Length >= 3
-                                && !prefixData.MayMatchThird(firstFourCharacters.thirdCharacter))
-                            {
-                                continue;
-                            }
+                            continue;
+                        }
 
-                            // shortcut to next prefixData if no match on fourth character
-                            if (pattern.Length >= 4
-                               && !prefixData.MayMatchFourth(firstFourCharacters.fourthCharacter))
-                            {
-                                continue;
-                            }
+                        // shortcut to next prefixData if no match on fourth character
+                        if (pattern.Length >= 4
+                           && !prefixData.MayMatchFourth(firstFourCharacters.fourthCharacter))
+                        {
+                            continue;
+                        }
 
-                            // now we know this prefixData may match
-                            switch (pattern[pattern.Length - 1]) // last character
-                            {
-                                case '.':
-                                    prefix = prefix.Substring(0, pattern.Length - 1);
-                                    if (prefixData.SetSearchRank(prefix, true) == true)
-                                    {
-                                        prefixDataList.Add(prefixData);
-                                        stopCharacterFound = true;
-                                        // exit early // if we have a '.' we do not want to continue
-                                        return prefixDataList;
-                                    }
-                                    break;
-                                default:
-                                    prefix = prefix.Substring(0, pattern.Length);
-                                    if (prefixData.SetSearchRank(prefix, true))
-                                    {
-                                        prefixDataList.Add(prefixData);
-                                    }
-                                    break;
-                            }
+                        // now we know this prefixData may match
+                        switch (pattern[pattern.Length - 1]) // last character
+                        {
+                            case '.':
+                                prefix = prefix.Substring(0, pattern.Length - 1);
+                                if (prefixData.GetSearchRank(prefix, true) != 0)
+                                {
+                                    prefixDataList.Add(prefixData);
+                                    stopCharacterFound = true;
+                                    // exit early // if we have a '.' we do not want to continue
+                                    return prefixDataList;
+                                }
+                                break;
+                            default:
+                                prefix = prefix.Substring(0, pattern.Length);
+                                if (prefixData.GetSearchRank(prefix, true) != 0)
+                                {
+                                    prefixDataList.Add(prefixData);
+                                }
+                                break;
                         }
                     }
 
@@ -578,6 +648,36 @@ namespace W6OP.CallParser
         }
 
         /// <summary>
+        /// The prefixDatas of a pattern whose index keys hold these first two
+        /// characters, in the pattern's own order. A pattern can hold over a
+        /// thousand prefixDatas, so testing each one for every call was most
+        /// of the lookup time. Each list is built the first time it is needed
+        /// and kept; the prefix data does not change after it is loaded.
+        /// </summary>
+        private PrefixData[] GetPatternCandidates(string patternKey, List<PrefixData> query, string first, string second)
+        {
+            var key = (patternKey, first, second);
+
+            if (!PatternCandidates.TryGetValue(key, out var candidates))
+            {
+                var list = new List<PrefixData>();
+                foreach (var prefixData in query)
+                {
+                    if (prefixData.PrimaryIndexKey.ContainsKey(first)
+                        && prefixData.SecondaryIndexKey.ContainsKey(second))
+                    {
+                        list.Add(prefixData);
+                    }
+                }
+
+                candidates = list.ToArray();
+                PatternCandidates.TryAdd(key, candidates);
+            }
+
+            return candidates;
+        }
+
+        /// <summary>
         /// Portable prefixes are prefixes that end with "/"
         /// This looks almost identical to MatchPattern() but creates the Hit
         /// here. When it returns true it inhibits a full dictionary search.
@@ -585,12 +685,12 @@ namespace W6OP.CallParser
         /// <param name="callStructure"></param>
         /// <param name="fullCall"></param>
         /// <returns></returns>
-        private bool CheckForPortablePrefix(CallStructure callStructure)
+        private bool CheckForPortablePrefix(CallStructure callStructure, LookupState state)
         {
             string prefix = callStructure.Prefix;
             StringBuilder patternBuilder = new StringBuilder();
 
-            if (!callStructure.Prefix.EndsWith("/"))
+            if (callStructure.Prefix.Length == 0 || callStructure.Prefix[callStructure.Prefix.Length - 1] != '/')
             {
                 //prefix = callStructure.Prefix + "/";
                 prefix = $"{ callStructure.Prefix}{"/"}";
@@ -601,7 +701,7 @@ namespace W6OP.CallParser
             // check cache first RA9BW/3
             //string[] array = prefix.Split();
             //var prefixDataList = GetPortablePrefixesEx(array, patternBuilder);
-            var prefixDataList = GetPortablePrefixes(prefix, patternBuilder);
+            var prefixDataList = GetPortablePrefixes(prefix, patternBuilder, out var searchRanks);
 
             if (prefixDataList.Count > 0)
             {
@@ -609,20 +709,20 @@ namespace W6OP.CallParser
                 {
                     // only keep the highest ranked prefixData for portable prefixes
                     // separates VK0M from VK0H and VP2V and VP2M
-                    var highestRanked = prefixDataList.OrderByDescending(x => x.SearchRank).ToList();
-                    int ranked = highestRanked[0].SearchRank;
+                    var highestRanked = prefixDataList.OrderByDescending(x => searchRanks[x]).ToList();
+                    int ranked = searchRanks[highestRanked[0]];
                     prefixDataList.Clear();
 
                     foreach (PrefixData prefixData in highestRanked)
                     {
-                        if (prefixData.SearchRank == ranked)
+                        if (searchRanks[prefixData] == ranked)
                         {
                             prefixDataList.Add(prefixData);
                         }
                     }
                 }
 
-                BuildHit(prefixDataList, callStructure);
+                BuildHit(prefixDataList, callStructure, null, state);
                 return true;
             }
 
@@ -657,7 +757,7 @@ namespace W6OP.CallParser
                             continue;
                         }
 
-                        if (prefixData.SetSearchRank(string.Join("", prefix), false))
+                        if (prefixData.GetSearchRank(string.Join("", prefix), false) != 0)
                         {
                             tempStorage.Add(prefixData);
                         }
@@ -683,10 +783,11 @@ namespace W6OP.CallParser
         /// <param name="prefixDataList"></param>
         /// <param name="tempStorage"></param>
         /// <param name="patternBuilder"></param>
-        private HashSet<PrefixData> GetPortablePrefixes(string prefix, StringBuilder patternBuilder)
+        private HashSet<PrefixData> GetPortablePrefixes(string prefix, StringBuilder patternBuilder, out Dictionary<PrefixData, int> searchRanks)
         {
             var prefixDataList = new HashSet<PrefixData>();
             var tempStorage = new HashSet<PrefixData>();
+            searchRanks = new Dictionary<PrefixData, int>();
 
             if (PortablePrefixes.TryGetValue(patternBuilder.ToString(), out var query))
             {
@@ -711,9 +812,11 @@ namespace W6OP.CallParser
                             continue;
                         }
 
-                        if (prefixData.SetSearchRank(prefix, false))
+                        int searchRank = prefixData.GetSearchRank(prefix, false);
+                        if (searchRank != 0)
                         {
                             tempStorage.Add(prefixData);
+                            searchRanks[prefixData] = searchRank;
                         }
                     }
 
@@ -737,9 +840,10 @@ namespace W6OP.CallParser
         /// <param name="foundItems"></param>
         /// <param name="baseCall"></param>
         /// <param name="prefix"></param>
-        private void BuildHit(HashSet<PrefixData> foundItems, CallStructure callStructure)
+        private void BuildHit(HashSet<PrefixData> foundItems, CallStructure callStructure,
+                              Dictionary<PrefixData, int> ranks, LookupState state)
         {
-            List<PrefixData> listByRank = foundItems.OrderByDescending(x => x.Rank).ThenByDescending(x => x.Kind).ToList();
+            List<PrefixData> listByRank = OrderByRank(foundItems, ranks);
 
             foreach (PrefixData prefixData in listByRank)
             {
@@ -749,15 +853,23 @@ namespace W6OP.CallParser
                 };
 
                 hit.CallSignFlags.UnionWith(callStructure.CallSignFlags);
-                HitList.Add(hit);
-
-                // add calls to the cache - if the call exists we won't have to redo all the 
-                // processing earlier the next time it comes in
-                if (IsBatchLookup)
-                {
-                    HitCache.TryAdd(hit.CallSign, hit);
-                }
+                state.Hits.Add(hit);
             }
+        }
+
+        /// <summary>
+        /// Order the matches by rank, then kind. Matches without a rank count as 0.
+        /// </summary>
+        private static List<PrefixData> OrderByRank(HashSet<PrefixData> foundItems, Dictionary<PrefixData, int> ranks)
+        {
+            if (foundItems.Count == 1)
+            {
+                return foundItems.ToList();
+            }
+
+            return foundItems.OrderByDescending(x => ranks != null && ranks.TryGetValue(x, out int rank) ? rank : 0)
+                             .ThenByDescending(x => x.Kind)
+                             .ToList();
         }
 
         /// <summary>
@@ -768,10 +880,10 @@ namespace W6OP.CallParser
         /// <param name="foundItems"></param>
         /// <param name="baseCall"></param>
         /// <param name="fullCall"></param>
-        private void MergeMultipleHits(HashSet<PrefixData> foundItems, CallStructure callStructure)
+        private void MergeMultipleHits(HashSet<PrefixData> foundItems, CallStructure callStructure,
+                                       Dictionary<PrefixData, int> ranks, LookupState state)
         {
-            List<PrefixData> HighestRankList = new List<PrefixData>();
-            HighestRankList = foundItems.OrderByDescending(x => x.Rank).ThenByDescending(x => x.Kind).ToList();
+            List<PrefixData> HighestRankList = OrderByRank(foundItems, ranks);
             var highestRanked = HighestRankList[0];
 
             Hit hit = new Hit(highestRanked)
@@ -807,17 +919,7 @@ namespace W6OP.CallParser
 
             hit.DXCCMerged = hit.DXCCMerged.OrderBy(item => item).ToHashSet();
 
-            HitList.Add(hit);
-
-            // add calls to the cache - if the call exists we won't have to redo all the 
-            // processing earlier the next time it comes in
-            if (IsBatchLookup)
-            {
-                if (!HitCache.ContainsKey(hit.CallSign))
-                {
-                    HitCache.TryAdd(hit.CallSign, hit);
-                }
-            }
+            state.Hits.Add(hit);
         }
 
         /// <summary>
@@ -827,7 +929,7 @@ namespace W6OP.CallParser
         /// </summary>
         /// <param name="callStructure"></param>
         /// <param name="fullCall"></param>
-        private bool CheckReplaceCallArea(CallStructure callStructure)
+        private bool CheckReplaceCallArea(CallStructure callStructure, LookupState state)
         {
             // UY0KM/0
             // see if the prefix == the first digit in the BaseCall
@@ -835,7 +937,7 @@ namespace W6OP.CallParser
             {
                 try
                 {
-                    string mainPrefix = SearchMainDictionary(callStructure, false);
+                    string mainPrefix = SearchMainDictionary(callStructure, false, state);
                     if (mainPrefix != "")
                     {
                         callStructure.Prefix = ReplaceCallArea(mainPrefix, callArea: callStructure.Prefix);
@@ -845,7 +947,7 @@ namespace W6OP.CallParser
                             _ => CallStructureType.PrefixCall,
                         };
 
-                        CollectMatches(callStructure);
+                        CollectMatches(callStructure, state);
                         return true;
                     }
                 }

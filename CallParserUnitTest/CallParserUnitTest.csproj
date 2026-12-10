@@ -83,6 +83,7 @@
     </Otherwise>
   </Choose>
   <ItemGroup>
+    <Compile Include="BatchLookupTests.cs" />
     <Compile Include="ParserUnitTest.cs" />
     <Compile Include="PrefixLookupTests.cs" />
     <Compile Include="QrzSessionTests.cs" />

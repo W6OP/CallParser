@@ -144,7 +144,7 @@ namespace W6OP.CallParser
                         SetCallSignFlags(firstComponent, "");
                         return;
                     }
-                    else if (firstComponent.StartsWith("VU4") || firstComponent.StartsWith("VU7"))
+                    else if (firstComponent.StartsWith("VU4", StringComparison.Ordinal) || firstComponent.StartsWith("VU7", StringComparison.Ordinal))
                     {
                         CallStructureType = CallStructureType.CallPrefix;
                         SetCallSignFlags(secondComponent, "");

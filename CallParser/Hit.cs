@@ -22,8 +22,11 @@ namespace W6OP.CallParser
             WAP = prefixData.WAP;
             Iota = prefixData.Iota;
             IsIota = prefixData.IsIota;
-            CQ = prefixData.CQ;
-            ITU = prefixData.ITU;
+            // copies, not the prefix data's own sets: a hit's sets are changed
+            // afterwards (call sign flags, merged zones), and the prefix data is
+            // shared by every lookup, including lookups running in parallel
+            CQ = prefixData.CQ == null ? null : new HashSet<int>(prefixData.CQ);
+            ITU = prefixData.ITU == null ? null : new HashSet<int>(prefixData.ITU);
             Admin1 = prefixData.Admin1;
             Admin2 = prefixData.Admin2;
             Latitude = prefixData.Latitude;
@@ -43,7 +46,7 @@ namespace W6OP.CallParser
             MainPrefix = prefixData.MainPrefix;
 
             Comment = prefixData.Comment;
-            CallSignFlags = prefixData.CallSignFlags;
+            CallSignFlags = prefixData.CallSignFlags == null ? null : new HashSet<CallSignFlags>(prefixData.CallSignFlags);
             IsQRZInformation = prefixData.IsQRZInformation;
 
             if (IsQRZInformation)
