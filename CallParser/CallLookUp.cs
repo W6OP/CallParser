@@ -186,6 +186,10 @@ namespace W6OP.CallParser
         /// away from them. For example, by returning a List, you've taken away the ability to 
         /// stream results which can have its own performance benefits. Your implementation 
         /// may change, but the caller can always turn an IEnumerable into a List if they need to.
+        ///
+        /// For large batches, turn on server garbage collection in the calling program's
+        /// App.config: &lt;runtime&gt;&lt;gcServer enabled="true"/&gt;&lt;/runtime&gt;. It roughly
+        /// doubles the speed on a 4-core machine. See README.md.
         /// </summary>
         /// <param name="callSigns"></param>
         /// <returns>IEnumerable<Hit></returns>
